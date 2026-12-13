@@ -112,3 +112,11 @@ ninfer_add_test(ninfer_qwen4_dflash2_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
+add_executable(ninfer_ple_disk_row_reader_test "${CMAKE_CURRENT_LIST_DIR}/ple/disk/test_row_reader.cpp")
+ninfer_test_includes(ninfer_ple_disk_row_reader_test)
+target_link_libraries(ninfer_ple_disk_row_reader_test PRIVATE ninfer_model_execution)
+add_test(NAME ninfer_ple_disk_row_reader_test
+  COMMAND ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/ple/disk/test_row_reader.py"
+    $<TARGET_FILE:ninfer_ple_disk_row_reader_test>)
+set_tests_properties(ninfer_ple_disk_row_reader_test PROPERTIES TIMEOUT 60)

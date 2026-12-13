@@ -170,6 +170,9 @@ ROW_SCALE_V1 = Layout(
 ROW_PAGED_G16_4K_V1 = Layout(
     "row_paged_g16_4k_v1", 4096, frozenset(("nf4_g16_e4m3fn",))
 )
+ROW_PAGED_G32_4K_V1 = Layout(
+    "row_paged_g32_4k_v1", 4096, frozenset(("q8_g32_fp16",))
+)
 ROW_GROUP_SCALE_V1 = Layout("row_group_scale_v1", 256, frozenset(("mxfp8",)))
 CSF_32X2_V1 = Layout("csf_32x2_v1", 256, frozenset(("nvfp4_mul",)))
 
@@ -184,6 +187,7 @@ LAYOUTS = MappingProxyType(
             BLOCK_SCALE_M128_K128_V1,
             ROW_SCALE_V1,
             ROW_PAGED_G16_4K_V1,
+            ROW_PAGED_G32_4K_V1,
             ROW_GROUP_SCALE_V1,
             CSF_32X2_V1,
         )
@@ -366,20 +370,32 @@ def row_scale_geometry(
 
 
 def row_paged_geometry(
-    format: str | Nf4Format, shape: Sequence[int]
+    format: str | Nf4Format | QuantFormat, shape: Sequence[int]
 ) -> RowPagedGeometry:
-    if not isinstance(_format(format), Nf4Format):
-        raise ValueError("row_paged_g16_4k_v1 requires NF4 G16")
+    """Whole encoded rows in 4 KiB pages.
+
+    NF4 G16 (row_paged_g16_4k_v1): K/2 code bytes, K/16 E4M3FN scales, then one FP32
+    divisor after the pages. Q8 G32 (row_paged_g32_4k_v1): K int8 codes and K/32
+    little-endian binary16 scales; no trailing word, so the divisor offset is the end.
+    """
+    spec = _format(format)
     n, k = _shape(shape, rank=2)
-    if k % 16:
-        raise ValueError("paged NF4 requires K divisible by 16")
-    row_bytes = k // 2 + k // 16
+    if isinstance(spec, Nf4Format):
+        if k % 16:
+            raise ValueError("paged NF4 requires K divisible by 16")
+        row_bytes, trailer = k // 2 + k // 16, 4
+    elif isinstance(spec, QuantFormat) and spec.name == "q8_g32_fp16":
+        if k % 32:
+            raise ValueError("paged Q8 requires K divisible by 32")
+        row_bytes, trailer = k + k // 16, 0
+    else:
+        raise ValueError("row-paged layouts require NF4 G16 or Q8 G32")
     rows_per_page = 4096 // row_bytes
     if rows_per_page == 0:
-        raise ValueError("encoded NF4 row exceeds 4096 bytes")
+        raise ValueError("encoded paged row exceeds 4096 bytes")
     pages = (n + rows_per_page - 1) // rows_per_page
     return RowPagedGeometry(
-        n, k, row_bytes, rows_per_page, pages, pages * 4096, pages * 4096 + 4
+        n, k, row_bytes, rows_per_page, pages, pages * 4096, pages * 4096 + trailer
     )
 
 
@@ -495,7 +511,7 @@ def encoded_size(
         if not isinstance(numeric_spec, Fp8RowFormat):
             raise ValueError("row_scale_v1 requires a row-scaled FP8 format")
         return row_scale_geometry(numeric_spec, shape).payload_bytes
-    if layout_spec is ROW_PAGED_G16_4K_V1:
+    if layout_spec in (ROW_PAGED_G16_4K_V1, ROW_PAGED_G32_4K_V1):
         return row_paged_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_GROUP_SCALE_V1:
         return row_group_scale_geometry(numeric_spec, shape).payload_bytes

@@ -8,7 +8,7 @@
 
 namespace ninfer::models::qwen4::ple::host {
 
-// Owns compact NF4 rows in ordinary RAM. Construction borrows the Reader for sequential
+// Owns compact encoded (NF4 or Q8) rows in ordinary RAM. Construction borrows the Reader for sequential
 // loading. Concurrent lookup only reads the table and writes the caller's destination.
 struct RowRequest {
     std::uint32_t destination, row;
@@ -42,7 +42,7 @@ private:
         };
 
         std::unique_ptr<std::byte, Free> rows;
-        Nf4Bf16Lut lut;
+        Nf4Bf16Lut lut; // Unused for Q8 rows.
         std::uint64_t end;
     };
 

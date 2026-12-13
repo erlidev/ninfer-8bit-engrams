@@ -1,6 +1,7 @@
 #include "models/qwen4/ple/disk/table.h"
 #include "models/qwen4/ple/host/table.h"
 #include "models/qwen4/ple/placement.h"
+#include "models/qwen4/ple/row_codec.h"
 #include "core/buffer.h"
 #include "core/io/read_queue.h"
 
@@ -70,8 +71,11 @@ void run(const char* path) {
     for (const auto value : controls.multipliers) write(value);
     for (const auto value : controls.vocab_sizes) write(value);
     for (const auto value : controls.offsets) write(value);
-    write(static_cast<std::uint32_t>(starts.size()));
-    for (auto row : starts) write(*table.row(row).lut);
+    const bool nf4 = table.parameters().row.encoding == RowEncoding::Nf4G16;
+    if (nf4 != (first.lut != nullptr)) throw std::runtime_error("PLE LUT presence is wrong");
+    write(static_cast<std::uint32_t>(nf4 ? starts.size() : 0));
+    if (nf4)
+        for (auto row : starts) write(*table.row(row).lut);
 
     std::vector<ReadSegment> segments(table.geometry().max_row_segments);
     std::vector<io::DirectReadWindow> windows(segments.size());
@@ -83,7 +87,12 @@ void run(const char* path) {
     std::vector<io::ReadCompletion> completions(buffers.size());
     const auto& params = table.parameters();
     const auto width   = params.row.elements;
-    if (width == 128) {
+    if (width == 128 && params.row.encoding == RowEncoding::Q8G32) {
+        const auto& geometry = params.shards.front().geometry;
+        if (geometry.rows_per_page != 30 || weight_paged_row_offset(geometry, 29) != 3944 ||
+            weight_paged_row_offset(geometry, 30) != 4096 || params.row.bytes() != 136)
+            throw std::runtime_error("width-128 Q8 page tail is wrong");
+    } else if (width == 128) {
         const auto& geometry = params.shards.front().geometry;
         if (geometry.rows_per_page != 56 || weight_paged_row_offset(geometry, 55) != 3960 ||
             weight_paged_row_offset(geometry, 56) != 4096 ||
@@ -125,7 +134,7 @@ void run(const char* path) {
                             s.bytes);
             }
         }
-        decode_nf4_row(encoded, *row.lut, output);
+        decode_table_row(params.row, encoded, row.lut, output);
         resident.decode_row(id, actual);
         if (actual != output) throw std::runtime_error("Host and Disk BF16 words differ");
         std::cout.write(reinterpret_cast<const char*>(actual.data()), actual.size() * 2);

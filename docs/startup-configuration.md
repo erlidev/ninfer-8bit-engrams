@@ -288,6 +288,8 @@ resources. One-device execution needs no `[distributed]` section.
 | Variable | Behavior |
 |---|---|
 | `NINFER_VRAM_BUDGET_MIB` | Positive integer MiB cap on the Engine's device allocation budget; useful for RTX 5090 expert offload |
+| `NINFER_PLE_DISK_CACHE_MIB` | Integer MiB (0 disables) for the Disk PLE raw-row cache; default 64. Counted in planned Host memory |
+| `NINFER_PLE_IO_DEPTH` | Integer 1..4096 direct reads in flight for Disk PLE; default 128 |
 | `NINFER_CUDA_SYNC` | `spin` (default), `blocking`, `yield`, or `auto`; CUDA host-wait scheduling |
 | `NINFER_KPOOL_INDEXER_BF16` | GLM indexer uses FP8 by default; `1` selects BF16 at startup, independently of latent `kv_dtype` |
 | `NINFER_COMM_HCA` | Native RDMA: comma-separated local HCA names; unset allows discovery of available devices |

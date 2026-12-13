@@ -29,23 +29,31 @@ LookupParameters load_lookup_parameters(const artifact::Reader& reader,
     result.shards.reserve(table.parts.size());
     for (const auto& part : table.parts) {
         const auto& geometry = reader.geometry(part.object);
+        const bool nf4 = geometry.format == QType::NF4_G16_E4M3FN &&
+                         geometry.layout == QuantLayout::RowPagedG16_4K;
+        const bool q8 =
+            geometry.format == QType::Q8_G32_FP16 && geometry.layout == QuantLayout::RowPagedG32_4K;
+        const auto encoding = q8 ? RowEncoding::Q8G32 : RowEncoding::Nf4G16;
         if (result.shards.empty() && geometry.shape.size() == 2 &&
             geometry.shape[1] <= kMaxRowElements)
-            result.row.elements = static_cast<std::uint32_t>(geometry.shape[1]);
-        if (geometry.format != QType::NF4_G16_E4M3FN ||
-            geometry.layout != QuantLayout::RowPagedG16_4K || geometry.shape.size() != 2 ||
+            result.row = {static_cast<std::uint32_t>(geometry.shape[1]), encoding};
+        if ((!nf4 && !q8) || encoding != result.row.encoding || geometry.shape.size() != 2 ||
             !result.row.supported() || geometry.shape[1] != result.row.elements || part.begin ||
-            part.end != geometry.elements) {
-            throw ArtifactError("PLE requires complete NF4 shards of a common width (128 or 160)");
+            part.end != geometry.elements || geometry.row_bytes != result.row.bytes()) {
+            throw ArtifactError("PLE requires complete paged NF4 or Q8 shards of a common encoding "
+                                "and width (128 or 160)");
         }
         result.rows = checked_add(result.rows, geometry.shape[0], "PLE rows");
-        std::array<std::byte, 4> word{};
-        reader.read_into(checked_add(reader.directory().tensor(part.object).offset,
-                                     geometry.matrix_scale_offset, "PLE divisor offset"),
-                         word);
-        const auto divisor = std::bit_cast<float>(read_u32_le(word.data()));
-        if (!(divisor > 0) || !std::isfinite(divisor)) {
-            throw ArtifactError("PLE requires a positive finite divisor");
+        float divisor = 1;
+        if (nf4) {
+            std::array<std::byte, 4> word{};
+            reader.read_into(checked_add(reader.directory().tensor(part.object).offset,
+                                         geometry.matrix_scale_offset, "PLE divisor offset"),
+                             word);
+            divisor = std::bit_cast<float>(read_u32_le(word.data()));
+            if (!(divisor > 0) || !std::isfinite(divisor)) {
+                throw ArtifactError("PLE requires a positive finite divisor");
+            }
         }
         result.shards.push_back({part.object, geometry, result.rows, divisor});
     }

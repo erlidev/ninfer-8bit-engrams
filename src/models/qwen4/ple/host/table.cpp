@@ -1,5 +1,6 @@
 #include "models/qwen4/ple/host/table.h"
 
+#include "models/qwen4/ple/row_codec.h"
 #include "artifact/reader.h"
 
 #include <algorithm>
@@ -51,7 +52,9 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
         // Advisory only. The immutable backing stays pageable on kernels without THP.
         (void)madvise(address, size, MADV_HUGEPAGE);
         try {
-            const auto lut   = make_nf4_bf16_lut(shard.divisor);
+            const auto lut   = row_.encoding == RowEncoding::Nf4G16
+                                   ? make_nf4_bf16_lut(shard.divisor)
+                                   : Nf4Bf16Lut{};
             const auto pages = geometry.page_count;
             for (std::uint64_t first = 0; first < pages; first += block_pages) {
                 const auto count = std::min<std::uint64_t>(block_pages, pages - first);
@@ -62,12 +65,9 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
                     const auto row   = (first + p) * geometry.rows_per_page;
                     const auto valid = std::min<std::uint64_t>(rows - row, geometry.rows_per_page);
                     const auto* encoded = scratch.get() + p * kArtifactPage;
-                    for (std::size_t r = 0; r < valid; ++r) {
-                        const auto* end = encoded + (r + 1) * row_.bytes();
-                        if (std::any_of(end - row_.elements / 16, end,
-                                        [](std::byte s) { return s >= std::byte{127}; }))
-                            throw std::invalid_argument("invalid NF4 scale word");
-                    }
+                    for (std::size_t r = 0; r < valid; ++r)
+                        if (!row_scales_valid(row_, {encoded + r * row_.bytes(), row_.bytes()}))
+                            throw std::invalid_argument("invalid PLE row scale word");
                     std::memcpy(data.get() + row * row_.bytes(), scratch.get() + p * kArtifactPage,
                                 valid * row_.bytes());
                 }
@@ -96,7 +96,7 @@ Table::Row Table::locate(std::uint32_t global_row) const {
 void Table::decode_row(std::uint32_t global_row, std::span<std::uint16_t> output) const {
     if (output.size() != row_.elements) throw std::invalid_argument("invalid PLE Host row width");
     const auto row = locate(global_row);
-    decode_nf4_row_validated({row.encoded, row_.bytes()}, row.shard->lut, output);
+    decode_table_row_validated(row_, {row.encoded, row_.bytes()}, &row.shard->lut, output);
 }
 
 void Table::decode_rows(std::span<const RowRequest> requests,
@@ -107,12 +107,13 @@ void Table::decode_rows(std::span<const RowRequest> requests,
         const auto count = std::min(requests.size(), batch.size());
         for (std::size_t i = 0; i < count; ++i) {
             batch[i] = locate(requests[i].row);
-            __builtin_prefetch(batch[i].encoded, 0, 3);
+            for (std::size_t offset = 0; offset < row_.bytes(); offset += 64)
+                __builtin_prefetch(batch[i].encoded + offset, 0, 3);
             __builtin_prefetch(batch[i].encoded + row_.bytes() - 1, 0, 3);
         }
         for (std::size_t i = 0; i < count; ++i)
-            decode_nf4_row_validated(
-                {batch[i].encoded, row_.bytes()}, batch[i].shard->lut,
+            decode_table_row_validated(
+                row_, {batch[i].encoded, row_.bytes()}, &batch[i].shard->lut,
                 output.subspan(std::size_t(requests[i].destination) * row_.elements,
                                row_.elements));
         requests = requests.subspan(count);

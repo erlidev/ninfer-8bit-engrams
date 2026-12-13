@@ -16,6 +16,7 @@ from .codecs.nvfp4 import matrix_scale_words, swizzle_nvfp4_scales
 from .codecs.mxfp8 import validate_mxfp8_words
 from .codecs._tensor_bytes import _exact_uint8_matrix
 from .codecs.nf4 import divisor_word, nf4_rows
+from .codecs.q8_paged import q8_paged_rows
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
@@ -70,7 +71,9 @@ class TensorOutput:
         if self._padding_initialized:
             return
         obj = self.object
-        if obj.layout == "csf_32x2_v1":
+        if obj.layout == "row_paged_g32_4k_v1":
+            gaps = ()  # Pages are written whole, padding included.
+        elif obj.layout == "csf_32x2_v1":
             g = csf32_geometry(obj.shape, obj.layout_parameters["exception_count"])
             previous = 0
             gaps = []
@@ -143,6 +146,13 @@ class TensorOutput:
         self._padding()
         if isinstance(self.format, Nf4Format):
             self._write_nf4(row_begin, codes, scales, weight_scale)
+        elif obj.layout == "row_paged_g32_4k_v1":
+            if weight_scale is not None:
+                raise ValueError(f"{obj.id}: paged Q8 has no matrix scalar")
+            g = row_paged_geometry(self.format, obj.shape)
+            if row_begin != self._next_row:
+                raise ValueError("paged Q8 streaming output requires consecutive rows")
+            self._write_pages(g, q8_paged_rows(codes, scales, g.k))
         elif isinstance(self.format, QuantFormat):
             g = row_split_geometry(self.format, obj.shape)
             block = encode_row_split(codes, scales, self.format, (rows, k))
@@ -230,7 +240,12 @@ class TensorOutput:
         if 0 in self._matrix_scales and self._matrix_scales[0] != divisor:
             raise ValueError("NF4 divisor changed between row blocks")
         self._matrix_scales[0] = divisor
-        rows = nf4_rows(codes, scales, g.k)
+        self._write_pages(g, nf4_rows(codes, scales, g.k))
+        if self._next_row == g.n:
+            self.write_bytes(g.weight_divisor_offset, divisor)
+
+    def _write_pages(self, g, rows: np.ndarray) -> None:
+        """Stream consecutive encoded rows into whole 4 KiB pages."""
         self._next_row += rows.shape[0]
         if self._pending_rows is not None:
             rows = np.concatenate((self._pending_rows, rows), axis=0)
@@ -250,5 +265,3 @@ class TensorOutput:
         self._pending_rows = (
             rows[full * g.rows_per_page :].copy() if tail and not final else None
         )
-        if final:
-            self.write_bytes(g.weight_divisor_offset, divisor)

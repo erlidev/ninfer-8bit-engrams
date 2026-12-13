@@ -25,7 +25,9 @@ struct Table::Impl {
             const auto view = backing.object(shard.object);
             max_segments    = std::max(max_segments, view.segments.size());
             try {
-                shards.push_back({view, make_nf4_bf16_lut(shard.divisor)});
+                shards.push_back({view, parameters.row.encoding == RowEncoding::Nf4G16
+                                            ? make_nf4_bf16_lut(shard.divisor)
+                                            : Nf4Bf16Lut{}});
             } catch (const std::invalid_argument& e) {
                 throw artifact::ArtifactError(reader.directory().tensor(shard.object).id + ": " +
                                               e.what());
@@ -47,7 +49,8 @@ RowSource Table::row(std::uint32_t global_row) const {
     const auto& shard      = parameters.shards[index];
     const auto local       = global_row - (shard.row_end - shard.geometry.shape[0]);
     const auto& source     = impl_->shards[index];
-    return {source.object, weight_paged_row_offset(shard.geometry, local), &source.lut};
+    return {source.object, weight_paged_row_offset(shard.geometry, local),
+            parameters.row.encoding == RowEncoding::Nf4G16 ? &source.lut : nullptr};
 }
 
 const LookupParameters& Table::parameters() const noexcept { return impl_->parameters; }

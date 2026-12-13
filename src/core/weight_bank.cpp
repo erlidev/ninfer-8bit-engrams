@@ -16,7 +16,7 @@ void check_expert(const WeightBankView& bank, std::uint32_t expert) {
 } // namespace
 
 WeightBankLayout describe_weight_bank(const WeightGeometry& g, const WeightBankRegion& r) {
-    if (g.shape.size() < 2 || g.layout == QuantLayout::RowPagedG16_4K ||
+    if (g.shape.size() < 2 || row_paged_4k(g.layout) ||
         g.layout == QuantLayout::RowScale || !r.count || !r.rows || r.row_stride < r.rows) {
         throw std::invalid_argument("weight bank requires independently addressable matrices");
     }

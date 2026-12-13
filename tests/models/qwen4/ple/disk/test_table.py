@@ -17,13 +17,31 @@ from tools.artifact.schema import ResourceSpec, TensorSpec
 from tools.artifact.writer import ArtifactWriter
 
 
+def bf16_rne(value):
+    (bits,) = struct.unpack("<I", struct.pack("<f", value))
+    return ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16) & 0xFFFF
+
+
+def q8_expected(encoded, width):
+    scales = struct.unpack_from(f"<{width // 32}e", encoded, width)
+    codes = struct.unpack_from(f"<{width}b", encoded, 0)
+    # int8 * binary16 is exact in binary32 (and binary64), so only the BF16 step rounds.
+    return [bf16_rne(codes[k] * scales[k // 32]) for k in range(width)]
+
+
+def row_bytes_of(obj):
+    width = obj.shape[1]
+    return width + width // 16 if obj.format == "q8_g32_fp16" else width * 9 // 16
+
+
 def check(executable, path):
     with Artifact(path) as artifact:
         binding = artifact.directory.bindings["text/layers/1/ple/table"]
         parts = binding["parts"]
         objects = [artifact.by_id[p["object"]] for p in parts]
         width = objects[0].shape[1]
-        row_bytes = width * 9 // 16
+        q8 = objects[0].format == "q8_g32_fp16"
+        row_bytes = row_bytes_of(objects[0])
         per_page = 4096 // row_bytes
         ends = []
         rows = 0
@@ -48,10 +66,10 @@ def check(executable, path):
             "ple_hash_controls"
         ]
         assert data[8:288] == artifact.read_object(controls_id)
-        assert struct.unpack_from("<I", data, 288)[0] == len(objects)
+        assert struct.unpack_from("<I", data, 288)[0] == (0 if q8 else len(objects))
         offset = 292
         tables = []
-        for obj in objects:
+        for obj in [] if q8 else objects:
             pages = (obj.shape[0] + per_page - 1) // per_page
             (word,) = struct.unpack(
                 "<I", artifact.read_range(obj.offset + pages * 4096, 4)
@@ -68,27 +86,38 @@ def check(executable, path):
             encoded = artifact.read_range(
                 obj.offset + local // per_page * 4096 + local % per_page * row_bytes, row_bytes
             )
-            expected = [
-                tables[shard][
-                    encoded[width // 2 + k // 16] * 16
-                    + ((encoded[k // 2] >> (4 * (k % 2))) & 15)
+            expected = (
+                q8_expected(encoded, width)
+                if q8
+                else [
+                    tables[shard][
+                        encoded[width // 2 + k // 16] * 16
+                        + ((encoded[k // 2] >> (4 * (k % 2))) & 15)
+                    ]
+                    for k in range(width)
                 ]
-                for k in range(width)
-            ]
+            )
             assert list(struct.unpack_from(f"<{width}H", data, offset)) == expected, gid
             offset += 2 * width
         assert len(data) == offset
     print(
-        f"PLE width {width}: {len(objects)} LUTs and {len(ids)} Host/Disk rows match exact reference"
+        f"PLE {'Q8' if q8 else 'NF4'} width {width}: {len(tables)} LUTs and {len(ids)} "
+        "Host/Disk rows match exact reference"
     )
 
 
 def fixture(
-    path, divisor=2.0, invalid_controls=False, hash_controls=None, width=160, bad_scale=False
+    path,
+    divisor=2.0,
+    invalid_controls=False,
+    hash_controls=None,
+    width=160,
+    bad_scale=False,
+    sizes=None,
 ):
     row_bytes = width * 9 // 16
     per_page = 4096 // row_bytes
-    sizes = (per_page + 1, 2)
+    sizes = sizes or (per_page + 1, 2)
     specs = [ResourceSpec("controls", 280)] + [
         TensorSpec(f"shard-{i}", (n, width), "nf4_g16_e4m3fn", "row_paged_g16_4k_v1")
         for i, n in enumerate(sizes)
@@ -114,7 +143,7 @@ def fixture(
                 ]
             }
         },
-        max_file_bytes=12288,
+        max_file_bytes=max(12288, 4096 * (sum(sizes) // per_page + 4)),
     ) as writer:
         writer.write_object("controls", struct.pack("<35q", *controls))
         for i, n in enumerate(sizes):
@@ -133,13 +162,59 @@ def fixture(
             writer.write_object(f"shard-{i}", raw)
 
 
+def q8_fixture(path, width=160, bad_scale=False, sizes=None):
+    row_bytes = width + width // 16
+    per_page = 4096 // row_bytes
+    sizes = sizes or (per_page + 1, 2)
+    specs = [ResourceSpec("controls", 280)] + [
+        TensorSpec(f"shard-{i}", (n, width), "q8_g32_fp16", "row_paged_g32_4k_v1")
+        for i, n in enumerate(sizes)
+    ]
+    controls = [0x123456789123456, -77, 1234567890123456] + [1] * 16 + list(range(16))
+    # Scale words cover normals, subnormals, signed zero, negatives and the largest finite.
+    scale_words = [0x3C00, 0x0001, 0x8000, 0xBC00, 0x7BFF, 0x03FF, 0x2E66, 0xC0A0, 0x0000]
+    with ArtifactWriter(
+        path,
+        specs,
+        components={
+            "text": {"config": {}, "resources": {"ple_hash_controls": "controls"}}
+        },
+        bindings={
+            "text/layers/1/ple/table": {
+                "parts": [
+                    {"object": f"shard-{i}", "range": [0, n * width]}
+                    for i, n in enumerate(sizes)
+                ]
+            }
+        },
+        max_file_bytes=max(12288, 4096 * (sum(sizes) // per_page + 4)),
+    ) as writer:
+        writer.write_object("controls", struct.pack("<35q", *controls))
+        for i, n in enumerate(sizes):
+            raw = bytearray(((n + per_page - 1) // per_page) * 4096)
+            for r in range(n):
+                begin = r // per_page * 4096 + r % per_page * row_bytes
+                raw[begin : begin + width] = bytes(
+                    (j * 53 + r * 19 + i) % 256 for j in range(width)
+                )
+                words = [
+                    scale_words[(j + r + i) % len(scale_words)] for j in range(width // 32)
+                ]
+                raw[begin + width : begin + row_bytes] = struct.pack(
+                    f"<{len(words)}H", *words
+                )
+            if bad_scale and i == 0:
+                raw[width + 1] = 0x7C  # +inf in the first row's first scale
+            writer.write_object(f"shard-{i}", raw)
+
+
 def resegment(source, destination):
     # Split one row across three physical files, independently of the producer's
     # usual 4 KiB volume boundaries. The logical payload and represented values stay intact.
     with Artifact(source) as artifact:
         payload = artifact.read_range(0, artifact.payload_bytes)
         shard = artifact.by_id["shard-0"]
-        row_bytes = shard.shape[1] * 9 // 16
+        row_bytes = row_bytes_of(shard)
         boundary = shard.offset + (4096 // row_bytes - 1) * row_bytes + 37
         identity = artifact.artifact_id
     with source.open("rb") as f:
@@ -181,6 +256,18 @@ if __name__ == "__main__":
             split = Path(directory) / f"split-{width}.ninfer"
             resegment(path, split)
             check(executable, split)
+            path = Path(directory) / f"q8-{width}.ninfer"
+            q8_fixture(path, width=width)
+            check(executable, path)
+            split = Path(directory) / f"q8-split-{width}.ninfer"
+            resegment(path, split)
+            check(executable, split)
+        path = Path(directory) / "q8-bad-scale.ninfer"
+        q8_fixture(path, bad_scale=True)
+        result = subprocess.run(
+            [executable, str(path)], input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+        assert result.returncode == 1, ("q8-bad-scale", result.returncode, result.stderr)
         for name, options in (
             ("bad-divisor", {"divisor": 0}),
             ("bad-controls", {"invalid_controls": True}),

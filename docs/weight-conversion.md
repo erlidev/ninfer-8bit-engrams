@@ -45,6 +45,7 @@ The built-in recipes are ordinary Python functions in
 | `qwen3_8_27b_nvfp4` | Imported NVFP4/FP8, FP8 embedding generated from BF16 | `quantized` |
 | `qwen3_8_flash_next` | Q8 main projections, NVIDIA NVFP4 experts, block-FP8 MTP experts, NF4 PLE, BF16 auxiliary projections/Vision | `nvidia` |
 | `qwen4_35b_a3b` / `qwen4_35b_a3b_a16` | Calibrated NVFP4 routed experts (`AllowA4` / `A16Only`), row-scaled FP8 linear/shared/vocabulary, NF4 PLE, Q4/Q5/Q6/Q8 Vision, Q4 full-vocab proposal head, optional Q8/BF16 DFlash2 | Optional DFlash2 companion (`--dflash-model`); offline W4A4 activation calibration via `qwen4_35b_a3b_a16` → calibrate |
+| `qwen4_35b_a3b_ple_q8` / `qwen4_35b_a3b_a16_ple_q8` | As `qwen4_35b_a3b` / `qwen4_35b_a3b_a16`, but the PLE table is paged Q8 (`q8_g32_fp16`, `row_paged_g32_4k_v1`, ~20.3 GiB) for Host RAM or Disk placement; Device placement is rejected | Same as `qwen4_35b_a3b` |
 | `glm5next` | NVIDIA NVFP4 Main experts/dense MLP, Q8 KDA and MLA output/shared projections, block-FP8 MTP experts; BF16 Main head, embedding and Vision | None; NVIDIA checkpoint is the primary source |
 | `glm5next_fp4_local` | Native multiplier NVFP4/CSF, MXFP8 and block-FP8 with FP32 scales; retained floating-point parameters | None; NVIDIA FP4 Local checkpoint is the primary source |
 | `inkling2` | Native `nvfp4_mul` (layers 0–19) and `mxfp8` (layers 20–23) routed MoE experts; BF16/FP32 backbone, PE-Lang Vision and 3-layer DSpark | None (`mtp.safetensors` from `--model` or `--source dspark=PATH`) |

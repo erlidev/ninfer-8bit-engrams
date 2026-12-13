@@ -83,8 +83,7 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
     if (c.ple) {
         const auto table = binder.parameter(
             "text/layers/" + std::to_string(c.ple->layer) + "/ple/table",
-            {std::uint64_t(c.ple->shards) * c.ple->rows_per_shard, c.ple->row_width},
-            QType::NF4_G16_E4M3FN);
+            {std::uint64_t(c.ple->shards) * c.ple->rows_per_shard, c.ple->row_width});
         auto lookup = ple::load_lookup_parameters(
             reader, table.binding,
             binder.resource_bytes(binder.resource("text", "ple_hash_controls")),

@@ -361,7 +361,8 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         }
     }
     for (const char* name :
-         {"NINFER_VRAM_BUDGET_MIB", "NINFER_CUDA_SYNC", "NINFER_KPOOL_INDEXER_BF16"}) {
+         {"NINFER_VRAM_BUDGET_MIB", "NINFER_CUDA_SYNC", "NINFER_KPOOL_INDEXER_BF16",
+          "NINFER_PLE_DISK_CACHE_MIB", "NINFER_PLE_IO_DEPTH"}) {
         if (const char* value = std::getenv(name)) out.environment.emplace(name, value);
     }
     return out;

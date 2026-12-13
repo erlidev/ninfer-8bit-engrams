@@ -20,6 +20,11 @@ struct PrepareOptions {
     CpuAffinity affinity;
 };
 
+// Applies NINFER_PLE_DISK_CACHE_MIB (Disk raw-row cache, MiB, 0 disables it) and
+// NINFER_PLE_IO_DEPTH (Disk direct reads in flight, 1..4096) when set. Both feed planned
+// startup memory, so they are read once while planning. Malformed values are rejected.
+void apply_disk_environment(PrepareOptions&);
+
 enum class PrepareStatus { Preparing, HostReady, Cancelled, Failed };
 
 // Borrows the producer's fixed arrays until release. Only the Program thread appends IDs.

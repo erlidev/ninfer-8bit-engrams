@@ -120,6 +120,7 @@ ExecutionPlan physical_plan(std::shared_ptr<const execution::ModelProfile> profi
         auto& ple         = out.ple.emplace();
         ple.max_rows      = o.max_concurrency;
         ple.max_positions = out.persistent.buffers.batch.max_positions;
+        if (out.profile->ple_placement == ple::Placement::Disk) ple::apply_disk_environment(ple);
     }
     const bool handoff = out.ple && out.profile->ple_placement != ple::Placement::Device;
     if (handoff) {

@@ -7,6 +7,7 @@ import pytest
 from safetensors.torch import load_file, save_file
 import torch
 
+from tools.artifact.formats import NF4_CODEBOOK
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
 from tools.convert.__main__ import main
@@ -563,6 +564,56 @@ def test_official_qwen4_text_only_has_no_proposal(qwen4_checkpoint, tmp_path):
     with Artifact(destination) as artifact:
         assert "proposal" not in artifact.directory.components["text"]
         assert "proposal/head" not in artifact.directory.bindings
+
+
+def test_qwen4_ple_q8_recipe(qwen4_checkpoint, tmp_path):
+    from tools.artifact.codecs.q8_paged import decode_q8_paged_words, dequantize_q8_paged
+    from tools.artifact.codecs.nf4 import decode_nf4_words
+
+    tables = {}
+    for recipe in ("qwen4_35b_a3b_a16", "qwen4_35b_a3b_a16_ple_q8"):
+        destination = tmp_path / f"{recipe}.ninfer"
+        main(
+            [
+                "--model",
+                str(qwen4_checkpoint),
+                "--recipe",
+                recipe,
+                "--components",
+                "text",
+                "--device",
+                "cpu",
+                "--out",
+                str(destination),
+            ]
+        )
+        with Artifact(destination) as artifact:
+            parts = artifact.directory.bindings["text/layers/1/ple/table"]["parts"]
+            shards = [artifact.by_id[p["object"]] for p in parts]
+            tables[recipe] = [(s, artifact.read_object(s.id)) for s in shards]
+    with SafetensorsSource(qwen4_checkpoint) as base:
+        model = build_model(base, components=("text",))
+        reference = model.parameters["text/layers/1/ple/table"].source
+        rows, width = tables["qwen4_35b_a3b_a16"][0][0].shape
+        exact = reference.values(0, rows * width).float().reshape(rows, width)
+    nf4_shard, nf4_raw = tables["qwen4_35b_a3b_a16"][0]
+    q8_shard, q8_raw = tables["qwen4_35b_a3b_a16_ple_q8"][0]
+    assert (q8_shard.format, q8_shard.layout, q8_shard.shape) == (
+        "q8_g32_fp16",
+        "row_paged_g32_4k_v1",
+        nf4_shard.shape,
+    )
+    codes, scales = decode_q8_paged_words(q8_raw, q8_shard.shape)
+    q8 = dequantize_q8_paged(codes, scales).float()
+    c, s, d = decode_nf4_words(nf4_raw, nf4_shard.shape)
+    indices = torch.stack((c & 15, c >> 4), -1).reshape(rows, width).long()
+    group = s.view(torch.float8_e4m3fn).float().repeat_interleave(16, dim=1)
+    nf4 = torch.tensor(NF4_CODEBOOK)[indices] * group / d
+
+    def rms(values):
+        return (values - exact).pow(2).mean().sqrt()
+
+    assert rms(q8) * 4 < rms(nf4)
 
 
 def test_qwen4_rejects_conflicting_chat_template_options(tmp_path, capsys):

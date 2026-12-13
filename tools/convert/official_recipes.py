@@ -398,7 +398,15 @@ def qwen3_8_flash_next(model, recipe, sources):
         )
 
 
-def _qwen4_35b_a3b(model, recipe, expert_policy):
+# PLE n-gram table encodings: (format, method, layout). Q8 keeps ~13x lower RMS error
+# than NF4 at 1.89x the bytes and is served from Host RAM or Disk only.
+_QWEN4_PLE = {
+    "nf4": ("nf4_g16_e4m3fn", stored_scale_mse, "row_paged_g16_4k_v1"),
+    "q8": ("q8_g32_fp16", grouped_mse, "row_paged_g32_4k_v1"),
+}
+
+
+def _qwen4_35b_a3b(model, recipe, expert_policy, ple="nf4"):
     cfg = model.config
     if cfg.get("architectures") != ["Qwen4MoeForCausalLM"]:
         raise ValueError("qwen4_35b_a3b requires Qwen4MoE mathematics")
@@ -410,6 +418,9 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
         q_gate_order="all_query_heads_then_all_gate_heads",
         convolution_order="tap_channel",
     )
+    ple_format, ple_method, ple_layout = _QWEN4_PLE[ple]
+    if ple == "q8":
+        recipe.provenance.update(ple_table="q8_g32_fp16 grouped_mse row_paged_g32_4k_v1")
     _optional(model, recipe, drafts=False)
     recipe.place("text/*", (0,))
     if "vision" in model.components:
@@ -519,9 +530,9 @@ def _qwen4_35b_a3b(model, recipe, expert_policy):
                     )
                 ],
                 shape=(rows, width),
-                format="nf4_g16_e4m3fn",
-                method=stored_scale_mse,
-                layout="row_paged_g16_4k_v1",
+                format=ple_format,
+                method=ple_method,
+                layout=ple_layout,
                 order=(4, layer, shard),
             )
     if "mtp" in model.components or "dflash2" in model.components:
@@ -537,6 +548,16 @@ def qwen4_35b_a3b(model, recipe, sources):
 def qwen4_35b_a3b_a16(model, recipe, sources):
     """Use the same expert weights with uncalibrated A16 activations."""
     _qwen4_35b_a3b(model, recipe, "A16Only")
+
+
+def qwen4_35b_a3b_ple_q8(model, recipe, sources):
+    """qwen4_35b_a3b with an 8-bit (Q8 G32) PLE table for Host RAM or Disk serving."""
+    _qwen4_35b_a3b(model, recipe, "AllowA4", ple="q8")
+
+
+def qwen4_35b_a3b_a16_ple_q8(model, recipe, sources):
+    """qwen4_35b_a3b_a16 with an 8-bit (Q8 G32) PLE table."""
+    _qwen4_35b_a3b(model, recipe, "A16Only", ple="q8")
 
 
 def _glm_dflash2(model, recipe):
@@ -910,4 +931,6 @@ RECIPES = {
     "qwen3_8_flash_next": qwen3_8_flash_next,
     "qwen4_35b_a3b": qwen4_35b_a3b,
     "qwen4_35b_a3b_a16": qwen4_35b_a3b_a16,
+    "qwen4_35b_a3b_ple_q8": qwen4_35b_a3b_ple_q8,
+    "qwen4_35b_a3b_a16_ple_q8": qwen4_35b_a3b_a16_ple_q8,
 }

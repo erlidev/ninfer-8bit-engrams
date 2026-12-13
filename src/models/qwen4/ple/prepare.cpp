@@ -6,8 +6,11 @@
 #include "ninfer/types.h"
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
 #include <limits>
 #include <mutex>
+#include <string>
 #include <stdexcept>
 #include <type_traits>
 
@@ -532,6 +535,26 @@ std::size_t PrepareService::memory_bytes() const noexcept {
                       : p.disk_reader->memory_bytes();
     return sizeof(Impl) + slots * sizeof(Impl::Window) + window_arrays(p.options, slots) +
            reader_bytes;
+}
+
+void apply_disk_environment(PrepareOptions& options) {
+    const auto read = [](const char* name, std::uint64_t min, std::uint64_t max)
+        -> std::optional<std::uint64_t> {
+        const char* value = std::getenv(name);
+        if (!value) return std::nullopt;
+        const std::string_view text(value);
+        std::uint64_t parsed = 0;
+        const auto result    = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || parsed < min ||
+            parsed > max)
+            throw std::invalid_argument(std::string(name) + " requires an integer in [" +
+                                        std::to_string(min) + ", " + std::to_string(max) + "]");
+        return parsed;
+    };
+    if (const auto mib = read("NINFER_PLE_DISK_CACHE_MIB", 0, 1ULL << 20))
+        options.cache_bytes = static_cast<std::size_t>(*mib) * 1024 * 1024;
+    if (const auto depth = read("NINFER_PLE_IO_DEPTH", 1, 4096))
+        options.io_depth = static_cast<std::uint32_t>(*depth);
 }
 
 std::size_t PrepareService::memory_bytes(disk::TableGeometry table, const PrepareOptions& options,

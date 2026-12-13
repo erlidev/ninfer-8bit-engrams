@@ -34,11 +34,14 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             host_profile_     = with_placement(ple::Placement::Host);
             host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
         }
-        device_profile_  = with_placement(ple::Placement::Device);
-        auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
-        device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
-                              resident.materialization().device_capacity_bytes +
-                              definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+        // The Device lookup kernel decodes NF4 pages only; Q8 tables use Host or Disk.
+        if (definition_->ple_parameters().row.encoding == ple::RowEncoding::Nf4G16) {
+            device_profile_  = with_placement(ple::Placement::Device);
+            auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
+            device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
+                                  resident.materialization().device_capacity_bytes +
+                                  definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+        }
     }
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
@@ -94,7 +97,7 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     case PlePlacement::Disk:
         return try_plan(ple::Placement::Disk);
     case PlePlacement::Auto:
-        if (placement == WeightPlacement::Resident)
+        if (placement == WeightPlacement::Resident && device_profile_)
             if (auto gpu = try_plan(ple::Placement::Device)) return gpu;
         if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
             try {

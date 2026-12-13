@@ -114,6 +114,8 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
             table = std::move(plan.disk_ple_);
             break;
         case ple::Placement::Device: {
+            if (definition->ple_parameters().row.encoding != ple::RowEncoding::Nf4G16)
+                throw std::invalid_argument("Device PLE placement requires an NF4 table");
             const auto& indices =
                 plan.selection_ ? plan.selection_->ple : plan.device_ple_requests_;
             DevicePleTable device_table;

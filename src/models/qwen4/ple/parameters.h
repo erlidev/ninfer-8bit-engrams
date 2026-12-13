@@ -16,14 +16,26 @@ enum class Placement { Disk, Device, Host };
 
 inline constexpr std::uint32_t kHeads          = 16;
 inline constexpr std::uint32_t kMaxRowElements = 160;
-inline constexpr std::size_t kMaxRowBytes      = kMaxRowElements * 9 / 16;
+
+// Encoded table rows. Nf4G16: K/2 NF4 code bytes and K/16 E4M3FN scales divided by a per-shard
+// divisor (row_paged_g16_4k_v1). Q8G32: K int8 codes and K/32 binary16 scales
+// (row_paged_g32_4k_v1). Both pack whole rows into 4 KiB pages.
+enum class RowEncoding : std::uint8_t { Nf4G16, Q8G32 };
+
+[[nodiscard]] constexpr std::size_t encoded_row_bytes(RowEncoding encoding,
+                                                      std::uint32_t elements) noexcept {
+    return encoding == RowEncoding::Q8G32 ? elements + elements / 16 : elements * 9 / 16;
+}
+
+inline constexpr std::size_t kMaxRowBytes = encoded_row_bytes(RowEncoding::Q8G32, kMaxRowElements);
 
 struct RowGeometry {
     std::uint32_t elements = 0;
+    RowEncoding encoding   = RowEncoding::Nf4G16;
 
     [[nodiscard]] bool supported() const noexcept { return elements == 128 || elements == 160; }
 
-    [[nodiscard]] std::size_t bytes() const noexcept { return elements * 9 / 16; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return encoded_row_bytes(encoding, elements); }
 
     [[nodiscard]] std::uint32_t embedding_elements() const noexcept { return kHeads * elements; }
 
@@ -46,7 +58,7 @@ struct TableShard {
     artifact::ObjectHandle object;
     WeightGeometry geometry;
     std::uint64_t row_end;
-    float divisor;
+    float divisor; // NF4 shards only; Q8 shards carry no matrix scale and store 1.
 };
 
 // Immutable lookup parameters in binding order. Representation and logical rows do not
@@ -61,8 +73,8 @@ struct LookupParameters {
 };
 
 // Parses controls and reads divisors, without materializing table rows or opening I/O backing.
-// The supported representation is complete NF4_G16_E4M3FN/RowPagedG16_4K shards with a common width
-// of 128 or 160.
+// The supported representations are complete NF4_G16_E4M3FN/RowPagedG16_4K or
+// Q8_G32_FP16/RowPagedG32_4K shards with a common encoding and a common width of 128 or 160.
 [[nodiscard]] LookupParameters load_lookup_parameters(const artifact::Reader&,
                                                       const artifact::Binding& table,
                                                       std::span<const std::byte> controls,

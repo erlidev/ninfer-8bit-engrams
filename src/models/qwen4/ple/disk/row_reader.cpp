@@ -1,5 +1,6 @@
 #include "models/qwen4/ple/disk/row_reader.h"
 
+#include "models/qwen4/ple/row_codec.h"
 #include "core/buffer.h"
 #include "core/io/read_queue.h"
 
@@ -72,14 +73,78 @@ private:
     std::vector<std::uint32_t> slots_;
 };
 
-struct CacheEntry {
-    std::uint32_t row = none;
-    std::array<std::byte, kMaxRowBytes> bytes;
-};
+// Four-way FIFO cache of raw encoded rows. Each set is one contiguous block sized by the
+// table's encoded row stride: [next][four row ids][four rows], rounded to 64 B.
+class RowCache {
+public:
+    static constexpr std::size_t kWays = 4;
 
-struct alignas(128) CacheSet {
-    std::array<CacheEntry, 4> ways;
-    std::uint32_t next = 0;
+    static std::size_t set_bytes(std::size_t row_bytes) noexcept {
+        return (sizeof(std::uint32_t) * (1 + kWays) + kWays * row_bytes + 63) / 64 * 64;
+    }
+
+    RowCache(std::size_t sets, std::size_t row_bytes)
+        : sets_(sets), row_bytes_(row_bytes), stride_(set_bytes(row_bytes)),
+          data_(sets * stride_) {
+        for (std::size_t s = 0; s < sets_; ++s)
+            for (std::size_t w = 0; w < kWays; ++w) store(id(s, w), none);
+    }
+
+    [[nodiscard]] bool empty() const noexcept { return !sets_; }
+
+    [[nodiscard]] const std::byte* find(std::uint32_t row) const noexcept {
+        if (!sets_) return nullptr;
+        const auto s = mix(row) % sets_;
+        for (std::size_t w = 0; w < kWays; ++w)
+            if (load(id(s, w)) == row) return bytes(s, w);
+        return nullptr;
+    }
+
+    void insert(std::uint32_t row, const std::byte* encoded) noexcept {
+        if (!sets_) return;
+        const auto s = mix(row) % sets_;
+        for (std::size_t w = 0; w < kWays; ++w)
+            if (load(id(s, w)) == row) return;
+        auto* next   = block(s);
+        const auto w = load(next) % kWays;
+        store(next, std::uint32_t(w + 1));
+        store(id(s, w), row);
+        std::memcpy(bytes(s, w), encoded, row_bytes_);
+    }
+
+    [[nodiscard]] std::size_t memory_bytes() const noexcept { return data_.size(); }
+
+private:
+    static std::uint32_t load(const std::byte* p) noexcept {
+        std::uint32_t v;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    }
+
+    static void store(std::byte* p, std::uint32_t v) noexcept { std::memcpy(p, &v, sizeof(v)); }
+
+    std::byte* block(std::size_t s) noexcept { return data_.data() + s * stride_; }
+
+    const std::byte* block(std::size_t s) const noexcept { return data_.data() + s * stride_; }
+
+    std::byte* id(std::size_t s, std::size_t w) noexcept {
+        return block(s) + sizeof(std::uint32_t) * (1 + w);
+    }
+
+    const std::byte* id(std::size_t s, std::size_t w) const noexcept {
+        return block(s) + sizeof(std::uint32_t) * (1 + w);
+    }
+
+    std::byte* bytes(std::size_t s, std::size_t w) noexcept {
+        return block(s) + sizeof(std::uint32_t) * (1 + kWays) + w * row_bytes_;
+    }
+
+    const std::byte* bytes(std::size_t s, std::size_t w) const noexcept {
+        return block(s) + sizeof(std::uint32_t) * (1 + kWays) + w * row_bytes_;
+    }
+
+    std::size_t sets_, row_bytes_, stride_;
+    std::vector<std::byte> data_;
 };
 
 } // namespace
@@ -128,7 +193,7 @@ struct RowReader::Impl {
     std::size_t ready_begin = 0, ready_end = 0;
     std::array<std::uint32_t, 2> queue_head{none, none}, queue_tail{none, none};
     Index row_index, page_index;
-    std::vector<CacheSet> cache;
+    RowCache cache;
     std::vector<artifact::ReadSegment> segments;
     HostBuffer slab;
     std::vector<MemorySpan> buffers;
@@ -138,7 +203,7 @@ struct RowReader::Impl {
 
     struct Layout {
         std::uint32_t owners, owner_rows, rows, fragments, parts, depth;
-        std::size_t cache_sets, segments, alignment = 4096, read_bytes = 4096;
+        std::size_t cache_sets, segments, row_bytes, alignment = 4096, read_bytes = 4096;
 
         [[nodiscard]] std::size_t bytes() const {
             return sizeof(Impl) + owners * sizeof(Owner) +
@@ -147,7 +212,8 @@ struct RowReader::Impl {
                    (std::bit_ceil(std::size_t(rows) * 2) +
                     std::bit_ceil(std::size_t(fragments) * 2)) *
                        sizeof(std::uint32_t) +
-                   cache_sets * sizeof(CacheSet) + segments * sizeof(artifact::ReadSegment) +
+                   cache_sets * RowCache::set_bytes(row_bytes) +
+                   segments * sizeof(artifact::ReadSegment) +
                    depth * (read_bytes + sizeof(MemorySpan) + sizeof(io::ReadCompletion) +
                             sizeof(std::uint32_t));
         }
@@ -156,7 +222,8 @@ struct RowReader::Impl {
     static Layout describe(TableGeometry table, std::uint32_t count, std::uint32_t per_owner,
                            std::uint32_t depth, std::size_t cache_bytes) {
         if (!table.row.supported() || !depth || depth > 65535 || !table.max_row_segments ||
-            !count || !per_owner || (cache_bytes && cache_bytes < sizeof(CacheSet)))
+            !count || !per_owner ||
+            (cache_bytes && cache_bytes < RowCache::set_bytes(table.row.bytes())))
             throw std::invalid_argument("invalid PLE row reader resources");
         // Later segments start at a V3 file's 4 KiB-aligned payload prefix. Only the
         // first segment can straddle a read page; each later segment is at most kMaxRowBytes.
@@ -167,8 +234,9 @@ struct RowReader::Impl {
             0,
             static_cast<std::uint32_t>(std::min(table.row.bytes(), table.max_row_segments + 1)),
             depth,
-            cache_bytes / sizeof(CacheSet),
-            table.max_row_segments};
+            cache_bytes / RowCache::set_bytes(table.row.bytes()),
+            table.max_row_segments,
+            table.row.bytes()};
         out.fragments  = capacity(std::uint64_t(out.rows) * out.parts);
         out.alignment  = table.memory_alignment;
         out.read_bytes = table.read_alignment;
@@ -184,7 +252,8 @@ struct RowReader::Impl {
           read_bytes(layout.read_bytes), owners(layout.owners), targets(layout.rows),
           rows(layout.rows), fragments(layout.fragments), pages(layout.fragments),
           inflight(layout.depth, none), ready_rows(layout.rows), row_index(layout.rows),
-          page_index(layout.fragments), cache(layout.cache_sets), segments(layout.segments),
+          page_index(layout.fragments), cache(layout.cache_sets, layout.row_bytes),
+          segments(layout.segments),
           completions(layout.depth) {
         for (auto& owner : owners) owner.targets.reserve(owner_rows);
         free_rows.resize(rows.size());
@@ -251,22 +320,7 @@ struct RowReader::Impl {
         return false;
     }
 
-    const CacheEntry* cached(std::uint32_t row) const {
-        if (cache.empty()) return nullptr;
-        for (const auto& entry : cache[mix(row) % cache.size()].ways)
-            if (entry.row == row) return &entry;
-        return nullptr;
-    }
-
-    void cache_row(const Row& row) {
-        if (cache.empty()) return;
-        auto& set = cache[mix(row.id) % cache.size()];
-        for (auto& entry : set.ways)
-            if (entry.row == row.id) return;
-        auto& entry = set.ways[set.next++ % set.ways.size()];
-        entry.row   = row.id;
-        entry.bytes = row.bytes;
-    }
+    void cache_row(const Row& row) { cache.insert(row.id, row.bytes.data()); }
 
     void unindex(std::uint32_t id) {
         auto& row = rows[id];
@@ -307,8 +361,9 @@ struct RowReader::Impl {
         const auto decoded = std::span(scratch).first(table.parameters().row.elements);
         if (!row.abandoned && !row.error) {
             try {
-                decode_nf4_row(std::span(row.bytes).first(table.parameters().row.bytes()), *row.lut,
-                               decoded);
+                const auto geometry = table.parameters().row;
+                decode_table_row(geometry, std::span(row.bytes).first(geometry.bytes()), row.lut,
+                                 decoded);
                 cache_row(row);
             } catch (...) { row.error = std::current_exception(); }
         }
@@ -413,8 +468,8 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
         row.lut           = source.lut;
         row.indexed       = true;
         p.row_index.insert(mix(row_id), id);
-        if (const auto* hit = p.cached(row_id)) {
-            row.bytes = hit->bytes;
+        if (const auto* hit = p.cache.find(row_id)) {
+            std::memcpy(row.bytes.data(), hit, p.table.parameters().row.bytes());
             row.ready = true;
             ++p.stats.cache_hits;
         } else {
@@ -477,8 +532,9 @@ void RowReader::request(std::uint32_t owner_id, std::uint32_t destination, std::
     row.head = target_id;
     owner.targets.push_back(target_id);
     if (row.ready) {
-        decode_nf4_row(std::span(row.bytes).first(p.table.parameters().row.bytes()), *row.lut,
-                       owner.output.subspan(std::size_t(destination) * width, width));
+        const auto geometry = p.table.parameters().row;
+        decode_table_row(geometry, std::span(row.bytes).first(geometry.bytes()), row.lut,
+                         owner.output.subspan(std::size_t(destination) * width, width));
     } else {
         ++row.active;
         ++owner.pending;
@@ -575,7 +631,7 @@ std::size_t RowReader::memory_bytes() const noexcept {
            p.rows.size() * (sizeof(Impl::Row) + 2 * sizeof(std::uint32_t)) +
            p.fragments.size() * sizeof(Impl::Fragment) +
            p.pages.size() * (sizeof(Impl::Page) + sizeof(std::uint32_t)) + p.row_index.bytes() +
-           p.page_index.bytes() + p.cache.size() * sizeof(CacheSet) +
+           p.page_index.bytes() + p.cache.memory_bytes() +
            p.segments.size() * sizeof(artifact::ReadSegment) + p.slab.size() +
            p.buffers.size() *
                (sizeof(MemorySpan) + sizeof(io::ReadCompletion) + sizeof(std::uint32_t));
